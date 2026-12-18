@@ -4,7 +4,7 @@ go 1.26.7
 
 require (
 	github.com/aws/aws-sdk-go-v2/config v1.33.30
-	github.com/aws/aws-sdk-go-v2/feature/rds/auth v1.5.3
+	github.com/aws/aws-sdk-go-v2/feature/rds/auth v1.7.16
 	github.com/go-logr/logr v1.4.4
 	github.com/lib/pq v1.12.3
 	github.com/onsi/ginkgo/v2 v2.36.0
