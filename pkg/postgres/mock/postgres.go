@@ -96,6 +96,20 @@ func (mr *MockPGMockRecorder) CreateDB(dbname, username any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CreateDB", reflect.TypeOf((*MockPG)(nil).CreateDB), dbname, username)
 }
 
+// GrantConnect mocks base method.
+func (m *MockPG) GrantConnect(dbname, role string) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GrantConnect", dbname, role)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// GrantConnect indicates an expected call of GrantConnect.
+func (mr *MockPGMockRecorder) GrantConnect(dbname, role any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GrantConnect", reflect.TypeOf((*MockPG)(nil).GrantConnect), dbname, role)
+}
+
 // CreateExtension mocks base method.
 func (m *MockPG) CreateExtension(db, extension string) error {
 	m.ctrl.T.Helper()

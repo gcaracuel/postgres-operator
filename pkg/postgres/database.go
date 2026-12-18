@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/lib/pq"
@@ -25,6 +26,7 @@ const (
 	TERMINATE_BACKEND       = `SELECT pg_terminate_backend(pg_stat_activity.pid) FROM pg_stat_activity	WHERE pg_stat_activity.datname = '%s' AND pid <> pg_backend_pid()`
 	GET_DB_OWNER            = `SELECT pg_catalog.pg_get_userbyid(d.datdba) FROM pg_catalog.pg_database d WHERE d.datname = '%s'`
 	GRANT_CREATE_SCHEMA     = `GRANT CREATE ON DATABASE "%s" TO "%s"`
+	GRANT_CONNECT           = `GRANT CONNECT ON DATABASE "%s" TO "%s"`
 )
 
 func (c *pg) CreateDB(dbname, role string) error {
@@ -46,6 +48,62 @@ func (c *pg) CreateDB(dbname, role string) error {
 		return err
 	}
 	return nil
+}
+
+// ErrNotReady is wrapped by statements that reference a database or a role that
+// does not exist yet, so that callers can retry later instead of treating it as
+// a failure.
+var ErrNotReady = errors.New("database or role does not exist yet")
+
+// IsNotReady reports whether err was caused by a database or a role that does
+// not exist yet.
+func IsNotReady(err error) bool {
+	return errors.Is(err, ErrNotReady)
+}
+
+// connectError classifies the errors GRANT CONNECT can return in the steady
+// state: a database or a role that does not exist yet, which is reported as
+// ErrNotReady, and an operator role that is not allowed to grant the privilege,
+// which is reported with a hint about what is missing.
+func connectError(err error) error {
+	var pqErr *pq.Error
+	if !errors.As(err, &pqErr) {
+		return err
+	}
+
+	switch pqErr.Code {
+	case "3D000", "42704": // invalid_catalog_name, undefined_object
+		return fmt.Errorf("%w: %s", ErrNotReady, pqErr.Message)
+	case "42501": // insufficient_privilege
+		return fmt.Errorf("%s: the operator role must own the database, be a member of its owner, or hold CONNECT with grant option: %w", pqErr.Message, err)
+	}
+
+	return err
+}
+
+// GrantConnect grants the CONNECT privilege on the given database to the given
+// role, so that the role can open a connection even when CONNECT is not granted
+// to PUBLIC (CloudNativePG 1.31+ revokes it on the databases it creates).
+//
+// The grant is idempotent. A database or role that does not exist yet is
+// reported as ErrNotReady so that the caller can retry later, instead of being
+// treated as a failure or silently dropped.
+func (c *pg) GrantConnect(dbname, role string) error {
+	if dbname == "" || role == "" {
+		return nil
+	}
+
+	_, err := c.db.Exec(fmt.Sprintf(GRANT_CONNECT, dbname, role))
+	if err == nil {
+		return nil
+	}
+
+	err = connectError(err)
+	if IsNotReady(err) {
+		c.log.Info(fmt.Sprintf("Postponed CONNECT grant on database %s to %s: %s", dbname, role, err.Error()))
+	}
+
+	return err
 }
 
 // reconcile the desired owner of the database

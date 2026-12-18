@@ -1,9 +1,12 @@
 package postgres
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/lib/pq"
 )
 
 func TestDefaultPrivilegesSQL(t *testing.T) {
@@ -68,5 +71,63 @@ func TestDefaultPrivilegesConstantsContainForRole(t *testing.T) {
 				t.Errorf("%s is missing FOR ROLE clause: %s", name, format)
 			}
 		})
+	}
+}
+
+func TestGrantConnectSQL(t *testing.T) {
+	got := fmt.Sprintf(GRANT_CONNECT, "my-db", "my-db-reader")
+	want := `GRANT CONNECT ON DATABASE "my-db" TO "my-db-reader"`
+	if got != want {
+		t.Errorf("got:  %s\nwant: %s", got, want)
+	}
+}
+
+func TestGrantConnectSkipsEmptyArguments(t *testing.T) {
+	// No database connection is needed: the statement is not even attempted.
+	c := &pg{}
+	for _, args := range [][2]string{{"", "my-db-reader"}, {"my-db", ""}} {
+		if err := c.GrantConnect(args[0], args[1]); err != nil {
+			t.Errorf("GrantConnect(%q, %q): unexpected error: %v", args[0], args[1], err)
+		}
+	}
+}
+
+func TestConnectErrorClassifiesMissingObjectsAsNotReady(t *testing.T) {
+	for _, code := range []pq.ErrorCode{"3D000", "42704"} {
+		t.Run(string(code), func(t *testing.T) {
+			err := connectError(&pq.Error{Code: code, Message: "does not exist"})
+			if !IsNotReady(err) {
+				t.Errorf("expected a not-ready error, got: %v", err)
+			}
+			// The original message must survive so the log line is useful.
+			if !strings.Contains(err.Error(), "does not exist") {
+				t.Errorf("expected the postgres message to be kept, got: %v", err)
+			}
+		})
+	}
+}
+
+func TestConnectErrorHintsOnInsufficientPrivilege(t *testing.T) {
+	err := connectError(&pq.Error{Code: "42501", Message: "permission denied for database"})
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if IsNotReady(err) {
+		t.Errorf("insufficient privilege must not be reported as not ready: %v", err)
+	}
+	if !strings.Contains(err.Error(), "grant option") {
+		t.Errorf("expected a hint about the privilege the operator role needs, got: %v", err)
+	}
+}
+
+func TestConnectErrorPassesThroughOtherErrors(t *testing.T) {
+	pgErr := &pq.Error{Code: "42P01", Message: "undefined_table"}
+	if got := connectError(pgErr); got != pgErr {
+		t.Errorf("expected the original error, got: %v", got)
+	}
+
+	plain := errors.New("connection reset by peer")
+	if got := connectError(plain); got != plain {
+		t.Errorf("expected the original error, got: %v", got)
 	}
 }
