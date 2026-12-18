@@ -37,6 +37,10 @@ type PostgresUserReconciler struct {
 	pg             postgres.PG
 	pgHost         string
 	pgUriArgs      string
+	clientHost     string
+	clientPort     string
+	clientUriArgs  string
+	clientSuffix   string
 	instanceFilter string
 	keepSecretName bool // use secret name as defined in PostgresUserSpec
 	cloudProvider  config.CloudProvider
@@ -50,6 +54,10 @@ func NewPostgresUserReconciler(mgr manager.Manager, cfg *config.Cfg, pg postgres
 		pg:             pg,
 		pgHost:         cfg.PostgresHost,
 		pgUriArgs:      cfg.PostgresUriArgs,
+		clientHost:     cfg.PostgresClientHost,
+		clientPort:     cfg.PostgresClientPort,
+		clientUriArgs:  cfg.PostgresClientUriArgs,
+		clientSuffix:   cfg.ClientSecretSuffix,
 		instanceFilter: cfg.AnnotationFilter,
 		keepSecretName: cfg.KeepSecretName,
 		cloudProvider:  cfg.CloudProvider,
@@ -366,21 +374,51 @@ func (r *PostgresUserReconciler) getPostgresCR(ctx context.Context, instance *db
 	return &database, nil
 }
 
-func (r *PostgresUserReconciler) newSecretForCR(reqLogger logr.Logger, cr *dbv1alpha1.PostgresUser, role, password, login string) (*corev1.Secret, error) {
-	hostname, port, err := net.SplitHostPort(r.pgHost)
+// connectionEndpoint describes one of the endpoints exposed in the user secret.
+type connectionEndpoint struct {
+	host     string
+	hostname string
+	port     string
+	uriArgs  string
+}
+
+// splitEndpoint splits a “host:port“ string, falling back to the plain host
+// and the default PostgreSQL port when no port is present.
+func (r *PostgresUserReconciler) splitEndpoint(reqLogger logr.Logger, host string) (string, string) {
+	hostname, port, err := net.SplitHostPort(host)
 	if err != nil {
-		hostname = r.pgHost
+		hostname = host
 		port = "5432"
-		reqLogger.Info(fmt.Sprintf("failed to parse host and port from: '%s', using default port 5432", r.pgHost))
+		reqLogger.Info(fmt.Sprintf("failed to parse host and port from: '%s', using default port 5432", host))
+	}
+	return hostname, port
+}
+
+// connectionData renders the connection-keys of a secret for the given endpoint.
+func connectionData(endpoint connectionEndpoint, role, password, database string) map[string][]byte {
+	pgUserUrl := fmt.Sprintf("postgresql://%s:%s@%s/%s", role, password, endpoint.host, database)
+	pgJDBCUrl := fmt.Sprintf("jdbc:postgresql://%s/%s", endpoint.host, database)
+	pgDotnetUrl := fmt.Sprintf("User ID=%s;Password=%s;Host=%s;Port=%s;Database=%s;", role, password, endpoint.hostname, endpoint.port, database)
+	pgDSN := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s", endpoint.hostname, endpoint.port, role, password, database)
+	if endpoint.uriArgs != "" {
+		pgDSN += " " + endpoint.uriArgs
 	}
 
-	pgUserUrl := fmt.Sprintf("postgresql://%s:%s@%s/%s", role, password, r.pgHost, cr.Status.DatabaseName)
-	pgJDBCUrl := fmt.Sprintf("jdbc:postgresql://%s/%s", r.pgHost, cr.Status.DatabaseName)
-	pgDotnetUrl := fmt.Sprintf("User ID=%s;Password=%s;Host=%s;Port=%s;Database=%s;", role, password, hostname, port, cr.Status.DatabaseName)
-	pgDSN := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s", hostname, port, role, password, cr.Status.DatabaseName)
-	if r.pgUriArgs != "" {
-		pgDSN += " " + r.pgUriArgs
+	return map[string][]byte{
+		"POSTGRES_URL":        []byte(pgUserUrl),
+		"POSTGRES_JDBC_URL":   []byte(pgJDBCUrl),
+		"POSTGRES_DOTNET_URL": []byte(pgDotnetUrl),
+		"POSTGRES_DSN":        []byte(pgDSN),
+		"HOST":                []byte(endpoint.host),
+		"URI_ARGS":            []byte(endpoint.uriArgs),
+		"PORT":                []byte(endpoint.port),
+		"HOSTNAME":            []byte(endpoint.hostname),
 	}
+}
+
+func (r *PostgresUserReconciler) newSecretForCR(reqLogger logr.Logger, cr *dbv1alpha1.PostgresUser, role, password, login string) (*corev1.Secret, error) {
+	hostname, port := r.splitEndpoint(reqLogger, r.pgHost)
+
 	labels := map[string]string{
 		"app": cr.Name,
 	}
@@ -393,33 +431,59 @@ func (r *PostgresUserReconciler) newSecretForCR(reqLogger logr.Logger, cr *dbv1a
 		name = cr.Spec.SecretName
 	}
 
+	var client connectionEndpoint
+	if r.clientHost != "" {
+		clientHostname, clientPort := r.splitEndpoint(reqLogger, r.clientHost)
+		if r.clientPort != "" {
+			clientPort = r.clientPort
+		}
+		client = connectionEndpoint{
+			host:     r.clientHost,
+			hostname: clientHostname,
+			port:     clientPort,
+			uriArgs:  r.clientUriArgs,
+		}
+	}
+
 	templateData, err := utils.RenderTemplate(cr.Spec.SecretTemplate, utils.TemplateContext{
-		Role:     role,
-		Host:     r.pgHost,
-		UriArgs:  r.pgUriArgs,
-		Database: cr.Status.DatabaseName,
-		Password: password,
-		Hostname: hostname,
-		Port:     port,
+		Role:           role,
+		Host:           r.pgHost,
+		UriArgs:        r.pgUriArgs,
+		Database:       cr.Status.DatabaseName,
+		Password:       password,
+		Hostname:       hostname,
+		Port:           port,
+		ClientHost:     client.host,
+		ClientHostname: client.hostname,
+		ClientPort:     client.port,
+		ClientUriArgs:  client.uriArgs,
+		ClientSuffix:   r.clientSuffix,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("render templated keys: %w", err)
 	}
 
-	data := map[string][]byte{
-		"POSTGRES_URL":        []byte(pgUserUrl),
-		"POSTGRES_JDBC_URL":   []byte(pgJDBCUrl),
-		"POSTGRES_DOTNET_URL": []byte(pgDotnetUrl),
-		"POSTGRES_DSN":        []byte(pgDSN),
-		"HOST":                []byte(r.pgHost),
-		"DATABASE_NAME":       []byte(cr.Status.DatabaseName),
-		"URI_ARGS":            []byte(r.pgUriArgs),
-		"ROLE":                []byte(role),
-		"PASSWORD":            []byte(password),
-		"LOGIN":               []byte(login),
-		"PORT":                []byte(port),
-		"HOSTNAME":            []byte(hostname),
+	data := connectionData(connectionEndpoint{
+		host:     r.pgHost,
+		hostname: hostname,
+		port:     port,
+		uriArgs:  r.pgUriArgs,
+	}, role, password, cr.Status.DatabaseName)
+
+	data["DATABASE_NAME"] = []byte(cr.Status.DatabaseName)
+	data["ROLE"] = []byte(role)
+	data["PASSWORD"] = []byte(password)
+	data["LOGIN"] = []byte(login)
+
+	// Secondary, client-facing endpoint (e.g. the PgBouncer pooler). It is
+	// exposed with a suffix so that nothing breaks for consumers that already
+	// read the primary keys.
+	if client.host != "" {
+		for key, value := range connectionData(client, role, password, cr.Status.DatabaseName) {
+			data[fmt.Sprintf("%s_%s", key, r.clientSuffix)] = value
+		}
 	}
+
 	// templates may override standard keys
 	if len(templateData) > 0 {
 		maps.Copy(data, templateData)

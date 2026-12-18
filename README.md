@@ -65,6 +65,10 @@ Set environment variables in [`config/manager/operator.yaml`](config/manager/ope
 | `WATCH_NAMESPACE` | Namespace to watch. Empty string = all namespaces. | (all namespaces) |
 | `POSTGRES_INSTANCE` | Operator identity for multi-instance deployments. | (empty) |
 | `KEEP_SECRET_NAME` | Use user-provided secret names instead of auto-generated ones. | disabled |
+| `POSTGRES_CLIENT_HOST` | Extra client-facing endpoint (e.g. a PgBouncer `Pooler` service) exposed in the generated secrets. Empty = disabled. | (empty) |
+| `POSTGRES_CLIENT_PORT` | Port of `POSTGRES_CLIENT_HOST`. | port in `POSTGRES_CLIENT_HOST`, else `5432` |
+| `POSTGRES_CLIENT_URI_ARGS` | Connection arguments appended to the client-facing DSNs. | `POSTGRES_URI_ARGS` with `sslmode=require` |
+| `POSTGRES_CLIENT_SECRET_SUFFIX` | Suffix used for the client-facing secret keys. | `POOLER` |
 
 > **Note:**
 > If enabling `KEEP_SECRET_NAME`, ensure there are no secret name conflicts in your namespace to avoid reconcile loops.
@@ -254,6 +258,34 @@ With the help of annotations it is possible to create annotation-based copies of
 
 For more information and an example, see [kubernetes-replicator#pull-based-replication](https://github.com/mittwald/kubernetes-replicator#pull-based-replication)
 
+### Connection poolers (PgBouncer)
+
+By default the operator connects to PostgreSQL directly and every connection string it writes points at the primary
+service. When a connection pooler sits in front of the database (e.g. a CloudNativePG
+[`Pooler`](https://cloudnative-pg.io/documentation/current/connection_pooling/)), set `POSTGRES_CLIENT_HOST` to the
+pooler service and the operator will expose an **additional** set of keys in every user secret, leaving the primary
+keys untouched:
+
+| Primary key            | Pooler key                    |
+|------------------------|-------------------------------|
+| `HOST`                 | `HOST_POOLER`                 |
+| `HOSTNAME`             | `HOSTNAME_POOLER`             |
+| `PORT`                 | `PORT_POOLER`                 |
+| `URI_ARGS`             | `URI_ARGS_POOLER`             |
+| `POSTGRES_URL`         | `POSTGRES_URL_POOLER`         |
+| `POSTGRES_DSN`         | `POSTGRES_DSN_POOLER`         |
+| `POSTGRES_JDBC_URL`    | `POSTGRES_JDBC_URL_POOLER`    |
+| `POSTGRES_DOTNET_URL`  | `POSTGRES_DOTNET_URL_POOLER`  |
+
+`ROLE`, `PASSWORD`, `LOGIN` and `DATABASE_NAME` are shared by both endpoints and are not duplicated. The suffix
+(`POOLER`) is configurable through `POSTGRES_CLIENT_SECRET_SUFFIX`.
+
+The operator itself keeps using `POSTGRES_HOST` for all of its DDL/DCL work, so `CREATE DATABASE`, `ALTER ROLE` and the
+grants it performs never go through the pooler.
+
+CloudNativePG's `Pooler` terminates TLS for its clients (`client_tls_sslmode: require`), so the client-facing DSNs are
+built with `sslmode=require` unless `POSTGRES_CLIENT_URI_ARGS` overrides it.
+
 ### Secret Templating
 
 Users can specify the structure and content of secrets based on their unique requirements using standard
@@ -270,6 +302,12 @@ Available context:
 | `.Password` | Generated role password      |
 | `.Hostname` | Database host (without port) |
 | `.Port`     | Database port                |
+| `.UriArgs`  | Connection arguments of the primary endpoint |
+| `.ClientHost` | Client-facing (pooler) host, empty when not configured |
+| `.ClientHostname` | Client-facing host without port |
+| `.ClientPort` | Client-facing port |
+| `.ClientUriArgs` | Connection arguments of the client-facing endpoint |
+| `.ClientSuffix` | Suffix used for the client-facing keys (e.g. `POOLER`) |
 
 ### Compatibility
 
