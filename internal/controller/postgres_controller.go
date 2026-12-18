@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -20,6 +21,13 @@ import (
 	"github.com/movetokube/postgres-operator/pkg/utils"
 	kerrors "k8s.io/apimachinery/pkg/util/errors"
 )
+
+// connectRetryInterval is how soon a Postgres resource is reconciled again when
+// the CONNECT grants could not be applied yet, either because the database or a
+// role does not exist yet or because granting failed. It is short enough to heal
+// a race with the database or the role creation, and long enough to keep a
+// permanently broken grant from flooding the log.
+const connectRetryInterval = time.Minute
 
 // PostgresReconciler reconciles a Postgres object
 type PostgresReconciler struct {
@@ -191,14 +199,18 @@ func (r *PostgresReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		instance.Status.Roles.Owner = desiredOwner
 	}
 
-	// Make sure the managed group roles can connect to the database. Databases
-	// created by CloudNativePG 1.31+ no longer grant CONNECT to PUBLIC, so the
-	// roles that do not own the database (reader, writer) need it explicitly.
-	// This runs on every reconciliation, so roles and databases that existed
-	// before are fixed as well.
-	if err := r.ensureConnectPrivileges(instance); err != nil {
-		reqLogger.Error(err, "Could not grant CONNECT on the database")
-		return requeue(errors.NewInternalError(err))
+	// Make sure the managed roles can connect to the database. Databases created
+	// by CloudNativePG 1.31+ no longer grant CONNECT to PUBLIC, so the roles that
+	// do not own the database (reader, writer) need it explicitly. This runs on
+	// every reconciliation, so roles and databases that existed before are fixed
+	// as well.
+	//
+	// A failure here is not fatal: the remaining work still runs, the status of the
+	// resource is not marked as failed, and the grant is retried (see the requeue
+	// at the end of the reconciliation).
+	connectNotReady, connectErr := r.ensureConnectPrivileges(instance)
+	if connectErr != nil {
+		reqLogger.Error(connectErr, "Could not grant CONNECT on the database, retrying")
 	}
 
 	// create extensions
@@ -309,6 +321,12 @@ func (r *PostgresReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 	}
 
+	if connectErr != nil || connectNotReady {
+		// Retry soon instead of waiting for the next change to the resource or the
+		// periodic resync, which can be hours away.
+		return ctrl.Result{RequeueAfter: connectRetryInterval}, nil
+	}
+
 	reqLogger.Info("Reconciling done")
 	return ctrl.Result{}, nil
 }
@@ -354,32 +372,78 @@ func (r *PostgresReconciler) shouldDropDB(ctx context.Context, cr *dbv1alpha1.Po
 	return true
 }
 
-// SetupWithManager sets up the controller with the Manager.
+// connectRoles holds the roles the operator manages for the database of a
+// Postgres resource.
+type connectRoles struct {
+	owner  string
+	reader string
+	writer string
+}
+
+// managedConnectRoles returns the roles the operator manages for the database of
+// the given Postgres resource. The status is authoritative, because it also
+// records a renamed masterRole; when the status does not carry the roles (for
+// example a status written by an older version of the operator) the names the
+// creation path uses are assumed instead.
+func managedConnectRoles(instance *dbv1alpha1.Postgres) connectRoles {
+	roles := connectRoles{
+		owner:  instance.Status.Roles.Owner,
+		reader: instance.Status.Roles.Reader,
+		writer: instance.Status.Roles.Writer,
+	}
+
+	if roles.owner == "" {
+		roles.owner = instance.Spec.MasterRole
+		if roles.owner == "" {
+			roles.owner = fmt.Sprintf("%s-group", instance.Spec.Database)
+		}
+	}
+	if roles.reader == "" {
+		roles.reader = fmt.Sprintf("%s-reader", instance.Spec.Database)
+	}
+	if roles.writer == "" {
+		roles.writer = fmt.Sprintf("%s-writer", instance.Spec.Database)
+	}
+
+	return roles
+}
+
 // ensureConnectPrivileges grants CONNECT on the database of the given Postgres
 // resource to every role the operator manages for it.
-func (r *PostgresReconciler) ensureConnectPrivileges(instance *dbv1alpha1.Postgres) error {
-	roles := []struct {
+//
+// Every grant is attempted, even when an earlier one fails, so that one broken
+// role does not hide the others. A database or role that does not exist yet is
+// reported through notReady instead of as an error, so the caller can retry
+// without marking the resource as failed.
+func (r *PostgresReconciler) ensureConnectPrivileges(instance *dbv1alpha1.Postgres) (notReady bool, err error) {
+	roles := managedConnectRoles(instance)
+
+	var errs []error
+	for _, item := range []struct {
 		privilege string
 		role      string
 	}{
-		{"owner", instance.Status.Roles.Owner},
-		{"reader", instance.Status.Roles.Reader},
-		{"writer", instance.Status.Roles.Writer},
-	}
-
-	for _, item := range roles {
+		{"owner", roles.owner},
+		{"reader", roles.reader},
+		{"writer", roles.writer},
+	} {
 		if item.role == "" {
 			continue
 		}
-		if err := r.pg.GrantConnect(instance.Spec.Database, item.role); err != nil {
-			return fmt.Errorf("grant connect on database %s to %s role %s: %w",
-				instance.Spec.Database, item.privilege, item.role, err)
+		if grantErr := r.pg.GrantConnect(instance.Spec.Database, item.role); grantErr != nil {
+			if postgres.IsNotReady(grantErr) {
+				notReady = true
+				continue
+			}
+			errs = append(errs, fmt.Errorf("grant connect on database %s to %s role %s: %w",
+				instance.Spec.Database, item.privilege, item.role, grantErr))
 		}
 	}
 
-	return nil
+	return notReady, kerrors.NewAggregate(errs)
 }
 
+// SetupWithManager sets up the controller with the Manager.
 func (r *PostgresReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&dbv1alpha1.Postgres{}).

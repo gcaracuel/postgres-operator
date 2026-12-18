@@ -68,6 +68,14 @@ var _ = Describe("PostgresReconciler", func() {
 		return err
 	}
 
+	runReconcileResult := func(rp *PostgresReconciler, ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
+		res, err := rp.Reconcile(ctx, req)
+		if k8sManager != nil {
+			k8sManager.GetCache().WaitForCacheSync(ctx)
+		}
+		return res, err
+	}
+
 	BeforeEach(func() {
 		// Gomock
 		mockCtrl = gomock.NewController(GinkgoT())
@@ -494,26 +502,49 @@ var _ = Describe("PostgresReconciler", func() {
 				initClient(postgresCR, false)
 			})
 
-			It("should grant CONNECT to the owner, reader and writer roles", func() {
-				pg.EXPECT().CreateGroupRole(name + "-group").Return(nil)
-				pg.EXPECT().CreateGroupRole(name + "-reader").Return(nil)
-				pg.EXPECT().CreateGroupRole(name + "-writer").Return(nil)
-				pg.EXPECT().CreateDB(name, name+"-group").Return(nil)
-
-				pg.EXPECT().GrantConnect(name, name+"-group").Return(nil)
-				pg.EXPECT().GrantConnect(name, name+"-reader").Return(nil)
-				pg.EXPECT().GrantConnect(name, name+"-writer").Return(nil)
+			It("should grant CONNECT to the owner, reader and writer roles after creating the database", func() {
+				// InOrder: the grant can only succeed once the roles and the database exist.
+				gomock.InOrder(
+					pg.EXPECT().CreateGroupRole(name+"-group").Return(nil),
+					pg.EXPECT().CreateDB(name, name+"-group").Return(nil),
+					pg.EXPECT().CreateGroupRole(name+"-reader").Return(nil),
+					pg.EXPECT().CreateGroupRole(name+"-writer").Return(nil),
+					pg.EXPECT().GrantConnect(name, name+"-group").Return(nil),
+					pg.EXPECT().GrantConnect(name, name+"-reader").Return(nil),
+					pg.EXPECT().GrantConnect(name, name+"-writer").Return(nil),
+				)
 
 				Expect(runReconcile(rp, ctx, req)).To(Succeed())
 			})
 
-			It("should requeue when the grant fails", func() {
+			It("should keep reconciling and retry soon when a grant fails", func() {
 				pg.EXPECT().CreateGroupRole(gomock.Any()).Return(nil).AnyTimes()
 				pg.EXPECT().CreateDB(name, name+"-group").Return(nil)
-				pg.EXPECT().GrantConnect(name, name+"-group").Return(fmt.Errorf("permission denied"))
+				// A failure of one grant must not skip the remaining roles.
+				pg.EXPECT().GrantConnect(name, name+"-group").Return(fmt.Errorf("permission denied")).Times(1)
+				pg.EXPECT().GrantConnect(name, name+"-reader").Return(nil).Times(1)
+				pg.EXPECT().GrantConnect(name, name+"-writer").Return(nil).Times(1)
 
-				_, err := rp.Reconcile(ctx, req)
-				Expect(err).To(HaveOccurred())
+				res, err := runReconcileResult(rp, ctx, req)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(res.RequeueAfter).To(BeNumerically(">", 0))
+
+				// The resource is not reported as failed because of the grant.
+				foundPostgres := &v1alpha1.Postgres{}
+				Expect(cl.Get(ctx, types.NamespacedName{Name: name, Namespace: namespace}, foundPostgres)).To(BeNil())
+				Expect(foundPostgres.Status.Succeeded).To(BeTrue())
+			})
+
+			It("should retry soon when the database or a role does not exist yet", func() {
+				pg.EXPECT().CreateGroupRole(gomock.Any()).Return(nil).AnyTimes()
+				pg.EXPECT().CreateDB(name, name+"-group").Return(nil)
+				pg.EXPECT().GrantConnect(name, name+"-group").Return(fmt.Errorf("grant connect: %w", postgres.ErrNotReady))
+				pg.EXPECT().GrantConnect(name, name+"-reader").Return(nil)
+				pg.EXPECT().GrantConnect(name, name+"-writer").Return(nil)
+
+				res, err := runReconcileResult(rp, ctx, req)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(res.RequeueAfter).To(BeNumerically(">", 0))
 			})
 		})
 
@@ -540,6 +571,8 @@ var _ = Describe("PostgresReconciler", func() {
 			})
 
 			It("should grant CONNECT to the roles recorded in the status", func() {
+				pg.EXPECT().CreateGroupRole(gomock.Any()).Times(0)
+				pg.EXPECT().CreateDB(gomock.Any(), gomock.Any()).Times(0)
 				pg.EXPECT().GrantConnect(name, name+"-group").Return(nil)
 				pg.EXPECT().GrantConnect(name, name+"-reader").Return(nil)
 				pg.EXPECT().GrantConnect(name, name+"-writer").Return(nil)
@@ -547,8 +580,83 @@ var _ = Describe("PostgresReconciler", func() {
 				Expect(runReconcile(rp, ctx, req)).To(Succeed())
 			})
 		})
-	})
 
+		Context("when the status does not record the roles", func() {
+			var statuslessPostgres *v1alpha1.Postgres
+
+			BeforeEach(func() {
+				statuslessPostgres = &v1alpha1.Postgres{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      name,
+						Namespace: namespace,
+					},
+					Spec: v1alpha1.PostgresSpec{
+						Database: name,
+					},
+					Status: v1alpha1.PostgresStatus{
+						// Roles were not recorded by an older version of the operator.
+						Succeeded: true,
+					},
+				}
+			})
+
+			It("should fall back to the role names the creation path uses", func() {
+				initClient(statuslessPostgres, false)
+
+				pg.EXPECT().GrantConnect(name, name+"-group").Return(nil)
+				pg.EXPECT().GrantConnect(name, name+"-reader").Return(nil)
+				pg.EXPECT().GrantConnect(name, name+"-writer").Return(nil)
+
+				Expect(runReconcile(rp, ctx, req)).To(Succeed())
+			})
+
+			It("should fall back to MasterRole for the owner role", func() {
+				statuslessPostgres.Spec.MasterRole = "my-master-role"
+				initClient(statuslessPostgres, false)
+
+				pg.EXPECT().GrantConnect(name, "my-master-role").Return(nil)
+				pg.EXPECT().GrantConnect(name, name+"-reader").Return(nil)
+				pg.EXPECT().GrantConnect(name, name+"-writer").Return(nil)
+
+				Expect(runReconcile(rp, ctx, req)).To(Succeed())
+			})
+		})
+
+		Context("when the owner role is renamed through masterRole", func() {
+			BeforeEach(func() {
+				postgresCR = &v1alpha1.Postgres{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      name,
+						Namespace: namespace,
+					},
+					Spec: v1alpha1.PostgresSpec{
+						Database:   name,
+						MasterRole: "my-master-role",
+					},
+					Status: v1alpha1.PostgresStatus{
+						Succeeded: true,
+						Roles: v1alpha1.PostgresRoles{
+							Owner:  name + "-group",
+							Reader: name + "-reader",
+							Writer: name + "-writer",
+						},
+					},
+				}
+				initClient(postgresCR, false)
+			})
+
+			It("should grant CONNECT to the renamed owner role", func() {
+				gomock.InOrder(
+					pg.EXPECT().RenameGroupRole(name+"-group", "my-master-role").Return(nil),
+					pg.EXPECT().GrantConnect(name, "my-master-role").Return(nil),
+				)
+				pg.EXPECT().GrantConnect(name, name+"-reader").Return(nil)
+				pg.EXPECT().GrantConnect(name, name+"-writer").Return(nil)
+
+				Expect(runReconcile(rp, ctx, req)).To(Succeed())
+			})
+		})
+	})
 	Describe("Checking extensions logic", func() {
 		var postgresCR *v1alpha1.Postgres
 		BeforeEach(func() {
