@@ -151,6 +151,12 @@ spec:
 This creates a database called `test-db` and a role `test-db-group` that is set as the owner of the database.
 Reader and writer roles are also created. These roles have read and write permissions to all tables in the schemas created by the operator, if any.
 
+All these roles are granted `CONNECT` on the database, on every reconciliation. This is needed because PostgreSQL
+grants `CONNECT` to `PUBLIC` by default only for databases created before CloudNativePG 1.31, which revokes it on
+the databases it creates: without the grant, the reader and writer roles (which do not own the database) are refused
+with `permission denied for database`. Running the grant on every reconciliation also fixes roles and databases
+created earlier. The statement is idempotent, and a database or role that does not exist yet is skipped.
+
 ### PostgresUser
 
 ```yaml

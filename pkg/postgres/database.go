@@ -25,6 +25,7 @@ const (
 	TERMINATE_BACKEND       = `SELECT pg_terminate_backend(pg_stat_activity.pid) FROM pg_stat_activity	WHERE pg_stat_activity.datname = '%s' AND pid <> pg_backend_pid()`
 	GET_DB_OWNER            = `SELECT pg_catalog.pg_get_userbyid(d.datdba) FROM pg_catalog.pg_database d WHERE d.datname = '%s'`
 	GRANT_CREATE_SCHEMA     = `GRANT CREATE ON DATABASE "%s" TO "%s"`
+	GRANT_CONNECT           = `GRANT CONNECT ON DATABASE "%s" TO "%s"`
 )
 
 func (c *pg) CreateDB(dbname, role string) error {
@@ -45,6 +46,32 @@ func (c *pg) CreateDB(dbname, role string) error {
 	if err != nil {
 		return err
 	}
+	return nil
+}
+
+// GrantConnect grants the CONNECT privilege on the given database to the given
+// role, so that the role can open a connection even when CONNECT is not granted
+// to PUBLIC (CloudNativePG 1.31+ revokes it on the databases it creates).
+//
+// The grant is idempotent. A missing database (3D000) or role (42704) is not an
+// error: the reconciliation loop will retry once they exist.
+func (c *pg) GrantConnect(dbname, role string) error {
+	if dbname == "" || role == "" {
+		return nil
+	}
+
+	_, err := c.db.Exec(fmt.Sprintf(GRANT_CONNECT, dbname, role))
+	if err != nil {
+		if pqErr, ok := err.(*pq.Error); ok {
+			switch pqErr.Code {
+			case "3D000", "42704": // invalid_catalog_name, undefined_object
+				c.log.Info(fmt.Sprintf("Skipped CONNECT grant on database %s to %s: %s", dbname, role, pqErr.Message))
+				return nil
+			}
+		}
+		return err
+	}
+
 	return nil
 }
 

@@ -70,3 +70,11 @@ func TestDefaultPrivilegesConstantsContainForRole(t *testing.T) {
 		})
 	}
 }
+
+func TestGrantConnectSQL(t *testing.T) {
+	got := fmt.Sprintf(GRANT_CONNECT, "my-db", "my-db-reader")
+	want := `GRANT CONNECT ON DATABASE "my-db" TO "my-db-reader"`
+	if got != want {
+		t.Errorf("got:  %s\nwant: %s", got, want)
+	}
+}

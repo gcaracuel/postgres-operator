@@ -18,6 +18,7 @@ import (
 // PG is the interface for PostgreSQL operations.
 type PG interface {
 	CreateDB(dbname, username string) error
+	GrantConnect(dbname, role string) error
 	CreateSchema(db, role, schema string) error
 	CreateExtension(db, extension string) error
 	CreateGroupRole(role string) error

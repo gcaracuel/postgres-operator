@@ -191,6 +191,16 @@ func (r *PostgresReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		instance.Status.Roles.Owner = desiredOwner
 	}
 
+	// Make sure the managed group roles can connect to the database. Databases
+	// created by CloudNativePG 1.31+ no longer grant CONNECT to PUBLIC, so the
+	// roles that do not own the database (reader, writer) need it explicitly.
+	// This runs on every reconciliation, so roles and databases that existed
+	// before are fixed as well.
+	if err := r.ensureConnectPrivileges(instance); err != nil {
+		reqLogger.Error(err, "Could not grant CONNECT on the database")
+		return requeue(errors.NewInternalError(err))
+	}
+
 	// create extensions
 	for _, extension := range instance.Spec.Extensions {
 		// Check if extension is already added. Skip if already is added.
@@ -345,6 +355,31 @@ func (r *PostgresReconciler) shouldDropDB(ctx context.Context, cr *dbv1alpha1.Po
 }
 
 // SetupWithManager sets up the controller with the Manager.
+// ensureConnectPrivileges grants CONNECT on the database of the given Postgres
+// resource to every role the operator manages for it.
+func (r *PostgresReconciler) ensureConnectPrivileges(instance *dbv1alpha1.Postgres) error {
+	roles := []struct {
+		privilege string
+		role      string
+	}{
+		{"owner", instance.Status.Roles.Owner},
+		{"reader", instance.Status.Roles.Reader},
+		{"writer", instance.Status.Roles.Writer},
+	}
+
+	for _, item := range roles {
+		if item.role == "" {
+			continue
+		}
+		if err := r.pg.GrantConnect(instance.Spec.Database, item.role); err != nil {
+			return fmt.Errorf("grant connect on database %s to %s role %s: %w",
+				instance.Spec.Database, item.privilege, item.role, err)
+		}
+	}
+
+	return nil
+}
+
 func (r *PostgresReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&dbv1alpha1.Postgres{}).
