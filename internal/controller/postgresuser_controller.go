@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net"
 	"reflect"
+	"strings"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -37,6 +38,9 @@ type PostgresUserReconciler struct {
 	pg             postgres.PG
 	pgHost         string
 	pgUriArgs      string
+	poolerHost     string
+	poolerPort     string
+	poolerUriArgs  string
 	instanceFilter string
 	keepSecretName bool // use secret name as defined in PostgresUserSpec
 	cloudProvider  config.CloudProvider
@@ -50,6 +54,9 @@ func NewPostgresUserReconciler(mgr manager.Manager, cfg *config.Cfg, pg postgres
 		pg:             pg,
 		pgHost:         cfg.PostgresHost,
 		pgUriArgs:      cfg.PostgresUriArgs,
+		poolerHost:     cfg.PoolerHost,
+		poolerPort:     cfg.PoolerPort,
+		poolerUriArgs:  cfg.PoolerUriArgs,
 		instanceFilter: cfg.AnnotationFilter,
 		keepSecretName: cfg.KeepSecretName,
 		cloudProvider:  cfg.CloudProvider,
@@ -366,21 +373,64 @@ func (r *PostgresUserReconciler) getPostgresCR(ctx context.Context, instance *db
 	return &database, nil
 }
 
-func (r *PostgresUserReconciler) newSecretForCR(reqLogger logr.Logger, cr *dbv1alpha1.PostgresUser, role, password, login string) (*corev1.Secret, error) {
-	hostname, port, err := net.SplitHostPort(r.pgHost)
+// connectionEndpoint describes one of the endpoints exposed in the user secret.
+type connectionEndpoint struct {
+	host     string
+	hostname string
+	port     string
+	uriArgs  string
+}
+
+// splitEndpoint splits a “host:port“ string, falling back to the plain host
+// and the default PostgreSQL port when no port is present.
+func (r *PostgresUserReconciler) splitEndpoint(reqLogger logr.Logger, host string) (string, string) {
+	hostname, port, err := net.SplitHostPort(host)
 	if err != nil {
-		hostname = r.pgHost
+		hostname = host
 		port = "5432"
-		reqLogger.Info(fmt.Sprintf("failed to parse host and port from: '%s', using default port 5432", r.pgHost))
+		reqLogger.Info(fmt.Sprintf("failed to parse host and port from: '%s', using default port 5432", host))
+	}
+	return hostname, port
+}
+
+// connectionData renders the connection keys of a secret for the given endpoint.
+// With an empty prefix the keys are the usual ones (HOST, POSTGRES_DSN, ...),
+// with a prefix they are prefixed with it and the `POSTGRES_` part is dropped
+// (POOLER_HOST, POOLER_DSN, ...).
+func connectionData(prefix string, endpoint connectionEndpoint, role, password, database string) map[string][]byte {
+	pgUserUrl := fmt.Sprintf("postgresql://%s:%s@%s/%s", role, password, endpoint.host, database)
+	pgJDBCUrl := fmt.Sprintf("jdbc:postgresql://%s/%s", endpoint.host, database)
+	pgDotnetUrl := fmt.Sprintf("User ID=%s;Password=%s;Host=%s;Port=%s;Database=%s;", role, password, endpoint.hostname, endpoint.port, database)
+	pgDSN := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s", endpoint.hostname, endpoint.port, role, password, database)
+	if endpoint.uriArgs != "" {
+		pgDSN += " " + endpoint.uriArgs
 	}
 
-	pgUserUrl := fmt.Sprintf("postgresql://%s:%s@%s/%s", role, password, r.pgHost, cr.Status.DatabaseName)
-	pgJDBCUrl := fmt.Sprintf("jdbc:postgresql://%s/%s", r.pgHost, cr.Status.DatabaseName)
-	pgDotnetUrl := fmt.Sprintf("User ID=%s;Password=%s;Host=%s;Port=%s;Database=%s;", role, password, hostname, port, cr.Status.DatabaseName)
-	pgDSN := fmt.Sprintf("host=%s port=%s user=%s password=%s dbname=%s", hostname, port, role, password, cr.Status.DatabaseName)
-	if r.pgUriArgs != "" {
-		pgDSN += " " + r.pgUriArgs
+	keys := map[string]string{
+		"POSTGRES_URL":        pgUserUrl,
+		"POSTGRES_JDBC_URL":   pgJDBCUrl,
+		"POSTGRES_DOTNET_URL": pgDotnetUrl,
+		"POSTGRES_DSN":        pgDSN,
+		"HOST":                endpoint.host,
+		"URI_ARGS":            endpoint.uriArgs,
+		"PORT":                endpoint.port,
+		"HOSTNAME":            endpoint.hostname,
 	}
+
+	data := make(map[string][]byte, len(keys))
+	for key, value := range keys {
+		if prefix != "" {
+			key = prefix + "_" + strings.TrimPrefix(key, "POSTGRES_")
+		}
+		data[key] = []byte(value)
+	}
+
+	return data
+}
+
+func (r *PostgresUserReconciler) newSecretForCR(reqLogger logr.Logger, cr *dbv1alpha1.PostgresUser, role, password, login string) (*corev1.Secret, error) {
+	hostname, port := r.splitEndpoint(reqLogger, r.pgHost)
+
 	labels := map[string]string{
 		"app": cr.Name,
 	}
@@ -393,33 +443,55 @@ func (r *PostgresUserReconciler) newSecretForCR(reqLogger logr.Logger, cr *dbv1a
 		name = cr.Spec.SecretName
 	}
 
+	var pooler connectionEndpoint
+	if r.poolerHost != "" {
+		poolerHostname, poolerPort := r.splitEndpoint(reqLogger, r.poolerHost)
+		if r.poolerPort != "" {
+			poolerPort = r.poolerPort
+		}
+		pooler = connectionEndpoint{
+			host:     r.poolerHost,
+			hostname: poolerHostname,
+			port:     poolerPort,
+			uriArgs:  r.poolerUriArgs,
+		}
+	}
+
 	templateData, err := utils.RenderTemplate(cr.Spec.SecretTemplate, utils.TemplateContext{
-		Role:     role,
-		Host:     r.pgHost,
-		UriArgs:  r.pgUriArgs,
-		Database: cr.Status.DatabaseName,
-		Password: password,
-		Hostname: hostname,
-		Port:     port,
+		Role:           role,
+		Host:           r.pgHost,
+		UriArgs:        r.pgUriArgs,
+		Database:       cr.Status.DatabaseName,
+		Password:       password,
+		Hostname:       hostname,
+		Port:           port,
+		PoolerHost:     pooler.host,
+		PoolerHostname: pooler.hostname,
+		PoolerPort:     pooler.port,
+		PoolerUriArgs:  pooler.uriArgs,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("render templated keys: %w", err)
 	}
 
-	data := map[string][]byte{
-		"POSTGRES_URL":        []byte(pgUserUrl),
-		"POSTGRES_JDBC_URL":   []byte(pgJDBCUrl),
-		"POSTGRES_DOTNET_URL": []byte(pgDotnetUrl),
-		"POSTGRES_DSN":        []byte(pgDSN),
-		"HOST":                []byte(r.pgHost),
-		"DATABASE_NAME":       []byte(cr.Status.DatabaseName),
-		"URI_ARGS":            []byte(r.pgUriArgs),
-		"ROLE":                []byte(role),
-		"PASSWORD":            []byte(password),
-		"LOGIN":               []byte(login),
-		"PORT":                []byte(port),
-		"HOSTNAME":            []byte(hostname),
+	data := connectionData("", connectionEndpoint{
+		host:     r.pgHost,
+		hostname: hostname,
+		port:     port,
+		uriArgs:  r.pgUriArgs,
+	}, role, password, cr.Status.DatabaseName)
+
+	data["DATABASE_NAME"] = []byte(cr.Status.DatabaseName)
+	data["ROLE"] = []byte(role)
+	data["PASSWORD"] = []byte(password)
+	data["LOGIN"] = []byte(login)
+
+	// Optional pooler endpoint, exposed as extra POOLER_* keys next to the
+	// primary ones so that consumers can pick the endpoint they want.
+	if pooler.host != "" {
+		maps.Copy(data, connectionData("POOLER", pooler, role, password, cr.Status.DatabaseName))
 	}
+
 	// templates may override standard keys
 	if len(templateData) > 0 {
 		maps.Copy(data, templateData)

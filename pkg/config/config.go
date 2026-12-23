@@ -20,6 +20,18 @@ type Cfg struct {
 	KeepSecretName     bool
 	PostgresUseIAMAuth bool
 	AwsRegion          string
+
+	// PoolerHost, when set, enables an additional set of POOLER_* keys in the
+	// generated secrets pointing at a connection pooler (e.g. a CloudNativePG
+	// PgBouncer ``Pooler``). The primary keys are left untouched, so consumers
+	// can pick the endpoint they want, and the operator keeps using
+	// PostgresHost for its own DDL/DCL operations.
+	PoolerHost string
+	// PoolerPort overrides the port of PoolerHost. Defaults to the port found in
+	// PoolerHost, or 5432.
+	PoolerPort string
+	// PoolerUriArgs are appended to the pooler connection strings. Empty by default.
+	PoolerUriArgs string
 }
 
 var (
@@ -58,6 +70,10 @@ func Get() *Cfg {
 		if value, err := strconv.ParseBool(utils.GetEnv("KEEP_SECRET_NAME")); err == nil {
 			config.KeepSecretName = value
 		}
+
+		config.PoolerHost = utils.GetEnv("POOLER_HOST")
+		config.PoolerPort = utils.GetEnv("POOLER_PORT")
+		config.PoolerUriArgs = utils.GetEnv("POOLER_URI_ARGS")
 	})
 	return config
 }

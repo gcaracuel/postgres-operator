@@ -148,6 +148,13 @@ externalSecret: {}
 env: {}
   # POSTGRES_INSTANCE: "XXXXXXXXXX"
   # POSTGRES_CLOUD_PROVIDER: "AWS"
+  # When a connection pooler (e.g. a CloudNativePG `Pooler`) sits in front of
+  # PostgreSQL, expose it as an additional endpoint in the generated secrets.
+  # The primary keys (HOST, POSTGRES_DSN, ...) are left untouched; extra
+  # POOLER_* keys are added (POOLER_HOST, POOLER_DSN, POOLER_URL, ...).
+  # POOLER_HOST: "postgres-pooler.postgres.svc.cluster.local"
+  # POOLER_PORT: "5432"
+  # POOLER_URI_ARGS: ""   # e.g. "sslmode=require"
 
 # podMonitor is a custom resource used by the Prometheus-Operator and others
 podMonitor:

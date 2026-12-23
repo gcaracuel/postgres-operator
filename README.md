@@ -65,6 +65,9 @@ Set environment variables in [`config/manager/operator.yaml`](config/manager/ope
 | `WATCH_NAMESPACE` | Namespace to watch. Empty string = all namespaces. | (all namespaces) |
 | `POSTGRES_INSTANCE` | Operator identity for multi-instance deployments. | (empty) |
 | `KEEP_SECRET_NAME` | Use user-provided secret names instead of auto-generated ones. | disabled |
+| `POOLER_HOST` | Optional pooler endpoint (e.g. a PgBouncer `Pooler` service) exposed as extra `POOLER_*` keys in the generated secrets. Empty = disabled. | (empty) |
+| `POOLER_PORT` | Port of `POOLER_HOST`. | port in `POOLER_HOST`, else `5432` |
+| `POOLER_URI_ARGS` | Connection arguments appended to the pooler connection strings. | (empty) |
 
 > **Note:**
 > If enabling `KEEP_SECRET_NAME`, ensure there are no secret name conflicts in your namespace to avoid reconcile loops.
@@ -254,6 +257,31 @@ With the help of annotations it is possible to create annotation-based copies of
 
 For more information and an example, see [kubernetes-replicator#pull-based-replication](https://github.com/mittwald/kubernetes-replicator#pull-based-replication)
 
+### Connection poolers (PgBouncer)
+
+By default every connection string the operator writes points at the primary service. When a connection pooler sits in
+front of the database (e.g. a CloudNativePG
+[`Pooler`](https://cloudnative-pg.io/documentation/current/connection_pooling/)), set `POOLER_HOST` and the operator
+adds a second set of keys to every user secret, leaving the primary ones untouched so consumers can pick the endpoint
+they want:
+
+| Primary key            | Pooler key            |
+|------------------------|-----------------------|
+| `HOST`                 | `POOLER_HOST`         |
+| `HOSTNAME`             | `POOLER_HOSTNAME`     |
+| `PORT`                 | `POOLER_PORT`         |
+| `URI_ARGS`             | `POOLER_URI_ARGS`     |
+| `POSTGRES_URL`         | `POOLER_URL`          |
+| `POSTGRES_DSN`         | `POOLER_DSN`          |
+| `POSTGRES_JDBC_URL`    | `POOLER_JDBC_URL`     |
+| `POSTGRES_DOTNET_URL`  | `POOLER_DOTNET_URL`   |
+
+`ROLE`, `PASSWORD`, `LOGIN` and `DATABASE_NAME` are shared by both endpoints and are not duplicated. Nothing changes for
+consumers that already read the primary keys.
+
+The operator keeps using `POSTGRES_HOST` for all of its DDL/DCL work, so `CREATE DATABASE`, `ALTER ROLE` and the grants
+it performs never go through the pooler.
+
 ### Secret Templating
 
 Users can specify the structure and content of secrets based on their unique requirements using standard
@@ -270,6 +298,11 @@ Available context:
 | `.Password` | Generated role password      |
 | `.Hostname` | Database host (without port) |
 | `.Port`     | Database port                |
+| `.UriArgs`  | Connection arguments of the primary endpoint |
+| `.PoolerHost` | Pooler host, empty when not configured |
+| `.PoolerHostname` | Pooler host without port |
+| `.PoolerPort` | Pooler port |
+| `.PoolerUriArgs` | Connection arguments of the pooler endpoint |
 
 ### Compatibility
 

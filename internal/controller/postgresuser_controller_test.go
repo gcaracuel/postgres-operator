@@ -373,6 +373,78 @@ var _ = Describe("PostgresUser Controller", func() {
 			})
 		})
 
+		Context("Pooler endpoint", func() {
+			BeforeEach(func() {
+				initClient(postgresDB, nil, false)
+
+				Expect(cl.Create(ctx, postgresUser)).To(Succeed())
+
+				// Configure the additional pooler endpoint
+				rp.poolerHost = "postgres-pooler.postgres.svc.cluster.local"
+				rp.poolerUriArgs = "sslmode=require"
+			})
+
+			AfterEach(func() {
+				secretList := &corev1.SecretList{}
+				Expect(cl.List(ctx, secretList, client.InNamespace(namespace))).To(Succeed())
+				for _, secret := range secretList.Items {
+					Expect(cl.Delete(ctx, &secret)).To(Succeed())
+				}
+			})
+
+			expectRoleMocks := func() {
+				var capturedRole string
+				pg.EXPECT().GetDefaultDatabase().Return("postgres").AnyTimes()
+				pg.EXPECT().CreateUserRole(gomock.Any(), gomock.Any()).DoAndReturn(
+					func(role, password string) (string, error) {
+						capturedRole = role
+						return role, nil
+					})
+				pg.EXPECT().GrantRole(databaseName+"-writer", gomock.Any()).DoAndReturn(
+					func(groupRole, role string) error {
+						Expect(role).To(Equal(capturedRole))
+						return nil
+					})
+				pg.EXPECT().AlterDefaultLoginRole(gomock.Any(), gomock.Any()).Return(nil)
+			}
+
+			It("should expose the pooler keys next to the primary ones", func() {
+				expectRoleMocks()
+
+				Expect(runReconcile(rp, ctx, req)).To(Succeed())
+
+				foundSecret := &corev1.Secret{}
+				Expect(cl.Get(ctx, types.NamespacedName{Name: secretName + "-" + name, Namespace: namespace}, foundSecret)).To(Succeed())
+
+				// Primary endpoint is untouched
+				Expect(string(foundSecret.Data["HOST"])).To(Equal("postgres.local"))
+				Expect(string(foundSecret.Data["POSTGRES_DSN"])).To(ContainSubstring("host=postgres.local"))
+
+				// Pooler endpoint is exposed as extra POOLER_* keys
+				Expect(string(foundSecret.Data["POOLER_HOST"])).To(Equal("postgres-pooler.postgres.svc.cluster.local"))
+				Expect(string(foundSecret.Data["POOLER_HOSTNAME"])).To(Equal("postgres-pooler.postgres.svc.cluster.local"))
+				Expect(string(foundSecret.Data["POOLER_PORT"])).To(Equal("5432"))
+				Expect(string(foundSecret.Data["POOLER_URI_ARGS"])).To(Equal("sslmode=require"))
+				Expect(string(foundSecret.Data["POOLER_DSN"])).To(ContainSubstring("host=postgres-pooler.postgres.svc.cluster.local"))
+				Expect(string(foundSecret.Data["POOLER_DSN"])).To(HaveSuffix("sslmode=require"))
+				Expect(string(foundSecret.Data["POOLER_URL"])).To(ContainSubstring("@postgres-pooler.postgres.svc.cluster.local/"))
+				Expect(string(foundSecret.Data["POOLER_JDBC_URL"])).To(ContainSubstring("jdbc:postgresql://postgres-pooler.postgres.svc.cluster.local/"))
+				Expect(string(foundSecret.Data["POOLER_DOTNET_URL"])).To(ContainSubstring("Host=postgres-pooler.postgres.svc.cluster.local"))
+			})
+
+			It("should not add pooler keys when POOLER_HOST is not set", func() {
+				rp.poolerHost = ""
+				expectRoleMocks()
+
+				Expect(runReconcile(rp, ctx, req)).To(Succeed())
+
+				foundSecret := &corev1.Secret{}
+				Expect(cl.Get(ctx, types.NamespacedName{Name: secretName + "-" + name, Namespace: namespace}, foundSecret)).To(Succeed())
+				Expect(foundSecret.Data).To(HaveKey("POSTGRES_DSN"))
+				Expect(foundSecret.Data).NotTo(HaveKey("POOLER_DSN"))
+			})
+		})
+
 		Context("Instance filter", func() {
 			BeforeEach(func() {
 				// Set up annotated resources

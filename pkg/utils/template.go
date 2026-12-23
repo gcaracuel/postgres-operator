@@ -15,6 +15,13 @@ type TemplateContext struct {
 	Hostname string // Hostname is different from Host as it does not contain the port number.
 	Port     string
 	UriArgs  string
+
+	// PoolerHost and friends describe the optional pooler endpoint exposed in
+	// the secret next to the primary one.
+	PoolerHost     string
+	PoolerHostname string
+	PoolerPort     string
+	PoolerUriArgs  string
 }
 
 func RenderTemplate(data map[string]string, tc TemplateContext) (map[string][]byte, error) {
