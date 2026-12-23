@@ -373,16 +373,15 @@ var _ = Describe("PostgresUser Controller", func() {
 			})
 		})
 
-		Context("Client (pooler) endpoint", func() {
+		Context("Pooler endpoint", func() {
 			BeforeEach(func() {
 				initClient(postgresDB, nil, false)
 
 				Expect(cl.Create(ctx, postgresUser)).To(Succeed())
 
-				// Configure an additional, client-facing endpoint
-				rp.clientHost = "postgres-pooler.postgres.svc.cluster.local"
-				rp.clientUriArgs = "sslmode=require"
-				rp.clientSuffix = "POOLER"
+				// Configure the additional pooler endpoint
+				rp.poolerHost = "postgres-pooler.postgres.svc.cluster.local"
+				rp.poolerUriArgs = "sslmode=require"
 			})
 
 			AfterEach(func() {
@@ -421,20 +420,20 @@ var _ = Describe("PostgresUser Controller", func() {
 				Expect(string(foundSecret.Data["HOST"])).To(Equal("postgres.local"))
 				Expect(string(foundSecret.Data["POSTGRES_DSN"])).To(ContainSubstring("host=postgres.local"))
 
-				// Pooler endpoint is exposed with the configured suffix
-				Expect(string(foundSecret.Data["HOST_POOLER"])).To(Equal("postgres-pooler.postgres.svc.cluster.local"))
-				Expect(string(foundSecret.Data["HOSTNAME_POOLER"])).To(Equal("postgres-pooler.postgres.svc.cluster.local"))
-				Expect(string(foundSecret.Data["PORT_POOLER"])).To(Equal("5432"))
-				Expect(string(foundSecret.Data["URI_ARGS_POOLER"])).To(Equal("sslmode=require"))
-				Expect(string(foundSecret.Data["POSTGRES_DSN_POOLER"])).To(ContainSubstring("host=postgres-pooler.postgres.svc.cluster.local"))
-				Expect(string(foundSecret.Data["POSTGRES_DSN_POOLER"])).To(HaveSuffix("sslmode=require"))
-				Expect(string(foundSecret.Data["POSTGRES_URL_POOLER"])).To(ContainSubstring("@postgres-pooler.postgres.svc.cluster.local/"))
-				Expect(string(foundSecret.Data["POSTGRES_JDBC_URL_POOLER"])).To(ContainSubstring("jdbc:postgresql://postgres-pooler.postgres.svc.cluster.local/"))
-				Expect(string(foundSecret.Data["POSTGRES_DOTNET_URL_POOLER"])).To(ContainSubstring("Host=postgres-pooler.postgres.svc.cluster.local"))
+				// Pooler endpoint is exposed as extra POOLER_* keys
+				Expect(string(foundSecret.Data["POOLER_HOST"])).To(Equal("postgres-pooler.postgres.svc.cluster.local"))
+				Expect(string(foundSecret.Data["POOLER_HOSTNAME"])).To(Equal("postgres-pooler.postgres.svc.cluster.local"))
+				Expect(string(foundSecret.Data["POOLER_PORT"])).To(Equal("5432"))
+				Expect(string(foundSecret.Data["POOLER_URI_ARGS"])).To(Equal("sslmode=require"))
+				Expect(string(foundSecret.Data["POOLER_DSN"])).To(ContainSubstring("host=postgres-pooler.postgres.svc.cluster.local"))
+				Expect(string(foundSecret.Data["POOLER_DSN"])).To(HaveSuffix("sslmode=require"))
+				Expect(string(foundSecret.Data["POOLER_URL"])).To(ContainSubstring("@postgres-pooler.postgres.svc.cluster.local/"))
+				Expect(string(foundSecret.Data["POOLER_JDBC_URL"])).To(ContainSubstring("jdbc:postgresql://postgres-pooler.postgres.svc.cluster.local/"))
+				Expect(string(foundSecret.Data["POOLER_DOTNET_URL"])).To(ContainSubstring("Host=postgres-pooler.postgres.svc.cluster.local"))
 			})
 
-			It("should not create pooler keys when no client host is configured", func() {
-				rp.clientHost = ""
+			It("should not add pooler keys when POOLER_HOST is not set", func() {
+				rp.poolerHost = ""
 				expectRoleMocks()
 
 				Expect(runReconcile(rp, ctx, req)).To(Succeed())
@@ -442,7 +441,7 @@ var _ = Describe("PostgresUser Controller", func() {
 				foundSecret := &corev1.Secret{}
 				Expect(cl.Get(ctx, types.NamespacedName{Name: secretName + "-" + name, Namespace: namespace}, foundSecret)).To(Succeed())
 				Expect(foundSecret.Data).To(HaveKey("POSTGRES_DSN"))
-				Expect(foundSecret.Data).NotTo(HaveKey("POSTGRES_DSN_POOLER"))
+				Expect(foundSecret.Data).NotTo(HaveKey("POOLER_DSN"))
 			})
 		})
 

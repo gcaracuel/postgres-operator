@@ -21,20 +21,17 @@ type Cfg struct {
 	PostgresUseIAMAuth bool
 	AwsRegion          string
 
-	// PostgresClientHost, when set, is a secondary (client-facing) endpoint that
-	// is exposed in the generated secrets next to the primary one. It is meant
-	// for connection poolers (e.g. a CloudNativePG PgBouncer ``Pooler``) so that
-	// applications can opt in to it while the operator keeps using the primary
-	// host for its own DDL/DCL operations.
-	PostgresClientHost string
-	// PostgresClientPort defaults to the port found in PostgresClientHost, or 5432.
-	PostgresClientPort string
-	// PostgresClientUriArgs are appended to the client-facing connection strings.
-	// When unset, PostgresUriArgs is used with sslmode forced to UtilsDefaultSSLMode.
-	PostgresClientUriArgs string
-	// ClientSecretSuffix is the suffix appended to the connection keys of the
-	// client-facing endpoint (POSTGRES_DSN_POOLER, HOST_POOLER, ...).
-	ClientSecretSuffix string
+	// PoolerHost, when set, enables an additional set of POOLER_* keys in the
+	// generated secrets pointing at a connection pooler (e.g. a CloudNativePG
+	// PgBouncer ``Pooler``). The primary keys are left untouched, so consumers
+	// can pick the endpoint they want, and the operator keeps using
+	// PostgresHost for its own DDL/DCL operations.
+	PoolerHost string
+	// PoolerPort overrides the port of PoolerHost. Defaults to the port found in
+	// PoolerHost, or 5432.
+	PoolerPort string
+	// PoolerUriArgs are appended to the pooler connection strings. Empty by default.
+	PoolerUriArgs string
 }
 
 var (
@@ -74,18 +71,9 @@ func Get() *Cfg {
 			config.KeepSecretName = value
 		}
 
-		config.PostgresClientHost = utils.GetEnv("POSTGRES_CLIENT_HOST")
-		config.PostgresClientPort = utils.GetEnv("POSTGRES_CLIENT_PORT")
-		config.PostgresClientUriArgs = utils.GetEnv("POSTGRES_CLIENT_URI_ARGS")
-		config.ClientSecretSuffix = strings.ToUpper(utils.GetEnv("POSTGRES_CLIENT_SECRET_SUFFIX"))
-		if config.ClientSecretSuffix == "" {
-			config.ClientSecretSuffix = "POOLER"
-		}
-		if config.PostgresClientHost != "" && config.PostgresClientUriArgs == "" {
-			// TLS is mandatory on the pooler, so make sure the client-facing
-			// connection strings ask for it even if the primary ones don't.
-			config.PostgresClientUriArgs = utils.EnsureSSLMode(config.PostgresUriArgs, utils.DefaultSSLMode)
-		}
+		config.PoolerHost = utils.GetEnv("POOLER_HOST")
+		config.PoolerPort = utils.GetEnv("POOLER_PORT")
+		config.PoolerUriArgs = utils.GetEnv("POOLER_URI_ARGS")
 	})
 	return config
 }

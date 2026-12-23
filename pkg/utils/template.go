@@ -16,13 +16,12 @@ type TemplateContext struct {
 	Port     string
 	UriArgs  string
 
-	// ClientHost and friends describe the optional secondary (client-facing)
-	// endpoint exposed in the secret next to the primary one, e.g. a PgBouncer pooler.
-	ClientHost     string
-	ClientHostname string
-	ClientPort     string
-	ClientUriArgs  string
-	ClientSuffix   string
+	// PoolerHost and friends describe the optional pooler endpoint exposed in
+	// the secret next to the primary one.
+	PoolerHost     string
+	PoolerHostname string
+	PoolerPort     string
+	PoolerUriArgs  string
 }
 
 func RenderTemplate(data map[string]string, tc TemplateContext) (map[string][]byte, error) {
