@@ -19,7 +19,6 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  REPO_IMAGE_NAME: ${{ github.repository }}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -36,6 +35,13 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v7.0.1
+
+      # OCI/Docker repository names must be lowercase. github.repository keeps the
+      # owner's canonical casing (e.g. "Elenpay/postgres-operator", "Lunar-Rails/...").
+      # Deriving the slug from GITHUB_REPOSITORY keeps this workflow working in any
+      # owner/org, so forks and transfers need no edits.
+      - name: Resolve image name
+        run: echo "REPO_IMAGE_NAME=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4.4.0
