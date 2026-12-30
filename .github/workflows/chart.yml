@@ -61,9 +61,11 @@ jobs:
 
       - name: Push Charts to GHCR
         run: |
+          image_repo=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          echo "Pushing charts to oci://ghcr.io/${image_repo}/charts"
           for pkg in .cr-release-packages/*; do
             if [ -z "${pkg:-}" ]; then
               break
             fi
-            helm push "${pkg}" oci://ghcr.io/${{ github.repository }}/charts
+            helm push "${pkg}" "oci://ghcr.io/${image_repo}/charts"
           done
