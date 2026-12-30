@@ -59,8 +59,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Same lowercase rule as release.yml: helm push rejects OCI paths with
-      # uppercase characters, and github.repository preserves the owner's casing.
       - name: Push Charts to GHCR
         run: |
           image_repo=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
